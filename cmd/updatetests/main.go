@@ -188,21 +188,14 @@ func AnalyzeSource(name string, src []byte) (*CandidateFile, error) {
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
-			if d.Body == nil || (d.Recv == nil && isConstructorName(d.Name.Name)) {
-				continue
-			}
-			calls, err := analyzeFunction(fset, d)
-			if err != nil {
+			if err := checkFuncSignature(fset, d); err != nil {
 				return nil, err
 			}
-			if len(calls) > 0 {
-				cand.Functions = append(cand.Functions, CandidateFunction{
-					Name:  d.Name.Name,
-					Calls: calls,
-				})
+			if err := checkFuncBody(fset, d, cand); err != nil {
+				return nil, err
 			}
 		case *ast.GenDecl:
-			if err := checkOutsideFunction(fset, d); err != nil {
+			if err := checkConstructorReference(fset, d, "outside a function"); err != nil {
 				return nil, err
 			}
 		}
@@ -212,6 +205,91 @@ func AnalyzeSource(name string, src []byte) (*CandidateFile, error) {
 		return nil, nil
 	}
 	return cand, nil
+}
+
+func checkFuncSignature(fset *token.FileSet, decl *ast.FuncDecl) error {
+	if decl.Recv != nil {
+		if err := checkConstructorReference(fset, decl.Recv, "in function signature"); err != nil {
+			return err
+		}
+	}
+	if decl.Type != nil {
+		if err := checkConstructorReference(fset, decl.Type, "in function signature"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkFuncBody(fset *token.FileSet, decl *ast.FuncDecl, cand *CandidateFile) error {
+	if decl.Body == nil || isRecognizedWrapperDefinition(fset, decl) {
+		return nil
+	}
+	calls, err := analyzeFunction(fset, decl)
+	if err != nil {
+		return err
+	}
+	if len(calls) > 0 {
+		cand.Functions = append(cand.Functions, CandidateFunction{
+			Name:  decl.Name.Name,
+			Calls: calls,
+		})
+	}
+	return nil
+}
+
+// isRecognizedWrapperDefinition reports whether decl is the upstream helper
+// definition newClientServerPair that simply forwards to
+// newClientServerPairWithOptions with nil options.
+func isRecognizedWrapperDefinition(fset *token.FileSet, decl *ast.FuncDecl) bool {
+	if decl.Recv != nil || decl.Body == nil || decl.Name.Name != constructorPair {
+		return false
+	}
+	if len(decl.Body.List) != 1 {
+		return false
+	}
+	ret, ok := decl.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return false
+	}
+	call, ok := ret.Results[0].(*ast.CallExpr)
+	if !ok || call.Ellipsis.IsValid() || len(call.Args) != 3 {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	if !ok || id.Name != constructorPairWithOptions {
+		return false
+	}
+	if nilID, ok := call.Args[2].(*ast.Ident); !ok || nilID.Name != "nil" {
+		return false
+	}
+
+	paramNames := firstParamNames(decl.Type.Params, 2)
+	if len(paramNames) != 2 {
+		return false
+	}
+	first, ok := call.Args[0].(*ast.Ident)
+	if !ok || first.Name != paramNames[0] {
+		return false
+	}
+	second, ok := call.Args[1].(*ast.Ident)
+	return ok && second.Name == paramNames[1]
+}
+
+func firstParamNames(params *ast.FieldList, limit int) []string {
+	if params == nil {
+		return nil
+	}
+	var names []string
+	for _, field := range params.List {
+		for _, name := range field.Names {
+			names = append(names, name.Name)
+			if len(names) == limit {
+				return names
+			}
+		}
+	}
+	return names
 }
 
 func analyzeFunction(fset *token.FileSet, decl *ast.FuncDecl) ([]ConstructorCall, error) {
@@ -334,7 +412,7 @@ func parseConstructorCall(
 	return result, nil
 }
 
-func checkOutsideFunction(fset *token.FileSet, node ast.Node) error {
+func checkConstructorReference(fset *token.FileSet, node ast.Node, context string) error {
 	var err error
 	ast.Inspect(node, func(n ast.Node) bool {
 		if err != nil {
@@ -345,7 +423,7 @@ func checkOutsideFunction(fset *token.FileSet, node ast.Node) error {
 			return true
 		}
 		pos := fset.Position(id.Pos())
-		err = fmt.Errorf("%s:%d: unsupported use of %s outside a function", pos.Filename, pos.Line, id.Name)
+		err = fmt.Errorf("%s:%d: unsupported use of %s %s", pos.Filename, pos.Line, id.Name, context)
 		return false
 	})
 	return err

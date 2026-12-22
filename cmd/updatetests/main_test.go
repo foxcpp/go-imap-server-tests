@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -211,6 +212,42 @@ var pair = newClientServerPair(nil, nil)
 `,
 			wantParts: []string{"bad_test.go", constructorPair, "outside a function"},
 		},
+		{
+			name: "constructor reference in function signature",
+			src: `package imapclient_test
+
+func TestSignature(newClientServerPair func(*testing.T)) {}
+`,
+			wantParts: []string{"bad_test.go", constructorPair, "signature"},
+		},
+		{
+			name: "constructor reference in function result",
+			src: `package imapclient_test
+
+func TestSignature() newClientServerPair {
+	return nil
+}
+`,
+			wantParts: []string{"bad_test.go", constructorPair, "signature"},
+		},
+		{
+			name: "constructor reference in method receiver",
+			src: `package imapclient_test
+
+func (newClientServerPair) TestSignature() {}
+`,
+			wantParts: []string{"bad_test.go", constructorPair, "signature"},
+		},
+		{
+			name: "malformed wrapper definition",
+			src: `package imapclient_test
+
+func newClientServerPair(t *testing.T, initialState imap.ConnState) (*imapclient.Client, io.Closer) {
+	return newClientServerPairWithOptions(t, initialState)
+}
+`,
+			wantParts: []string{"bad_test.go", "newClientServerPair", "expected 3 arguments", "got 2"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -228,6 +265,44 @@ var pair = newClientServerPair(nil, nil)
 				}
 			}
 		})
+	}
+}
+
+func TestAnalyzeSourceNonWrapperNamedFunctionIsAnalyzed(t *testing.T) {
+	src := `package imapclient_test
+
+func newClientServerPairWithOptions(t *testing.T, state imap.ConnState, options *imapclient.Options) {
+	client, server := newClientServerPair(t, state)
+	_, _ = client, server
+}
+`
+
+	cand, err := AnalyzeSource("same_name_test.go", []byte(src))
+	if err != nil {
+		t.Fatalf("AnalyzeSource() error = %v", err)
+	}
+	if cand == nil || len(cand.Functions) != 1 {
+		t.Fatalf("AnalyzeSource() = %+v, want one candidate function", cand)
+	}
+	if cand.Functions[0].Name != constructorPairWithOptions {
+		t.Errorf("function name = %q, want %q", cand.Functions[0].Name, constructorPairWithOptions)
+	}
+}
+
+func TestAnalyzeSourceRecognizedWrapperDefinition(t *testing.T) {
+	src := `package imapclient_test
+
+func newClientServerPair(t *testing.T, initialState imap.ConnState) (*imapclient.Client, io.Closer) {
+	return newClientServerPairWithOptions(t, initialState, nil)
+}
+`
+
+	cand, err := AnalyzeSource("wrapper_test.go", []byte(src))
+	if err != nil {
+		t.Fatalf("AnalyzeSource() error = %v", err)
+	}
+	if cand != nil {
+		t.Fatalf("AnalyzeSource() = %+v, want nil for only wrapper definition", cand)
 	}
 }
 
@@ -315,8 +390,11 @@ func TestDiscoverUpstreamSelection(t *testing.T) {
 	if src.ModulePath != "github.com/emersion/go-imap/v2" {
 		t.Errorf("ModulePath = %q, want github.com/emersion/go-imap/v2", src.ModulePath)
 	}
-	if src.ModuleVersion != "v2.0.0-beta.10" {
-		t.Errorf("ModuleVersion = %q, want v2.0.0-beta.10", src.ModuleVersion)
+	if src.ModuleVersion == "" {
+		t.Error("ModuleVersion is empty")
+	}
+	if wantVersion := upstreamModuleVersion(t); src.ModuleVersion != wantVersion {
+		t.Errorf("ModuleVersion = %q, want %q", src.ModuleVersion, wantVersion)
 	}
 	if src.Dir == "" {
 		t.Fatal("Dir is empty")
@@ -388,6 +466,15 @@ func TestDiscoverUpstreamSelection(t *testing.T) {
 	if call.Kind != ConstructorWithOptions || call.StateExpr != "imap.ConnStateSelected" || call.OptionsExpr != "options" {
 		t.Errorf("TestClient_Notify call = %+v, want options-aware Selected with options", call)
 	}
+}
+
+func upstreamModuleVersion(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Version}}", upstreamModulePath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -m %s: %v: %s", upstreamModulePath, err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func ordinaryFixture(testName string) string {
