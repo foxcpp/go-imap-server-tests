@@ -492,7 +492,7 @@ func GenerateFiles(pkg SourcePackage, candidateFiles []CandidateFile) ([]Generat
 		return candidates[i].PackageName < candidates[j].PackageName
 	})
 	if len(candidates) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("no eligible upstream candidate files selected; refusing to generate empty suite")
 	}
 
 	targetPackage := candidates[0].PackageName
@@ -1228,8 +1228,9 @@ func functionReferencesPairUsing(unit *declUnit, pairUsing map[string]bool, mode
 	}
 	sf := unit.source
 	found := false
+	var scanErr error
 	ast.Inspect(fd, func(n ast.Node) bool {
-		if found {
+		if found || scanErr != nil {
 			return false
 		}
 		id, ok := n.(*ast.Ident)
@@ -1241,8 +1242,12 @@ func functionReferencesPairUsing(unit *declUnit, pairUsing map[string]bool, mode
 			return true
 		}
 		ref, ok, err := resolveIdentifier(id, parent, sf, unit.name, model)
-		if err != nil || !ok || ref.kind != refDecl || ref.unit == nil {
-			return err == nil
+		if err != nil {
+			scanErr = err
+			return false
+		}
+		if !ok || ref.kind != refDecl || ref.unit == nil {
+			return true
 		}
 		if ref.unit.isFunc && pairUsing[ref.unit.name] {
 			if sel, ok := parent.(*ast.SelectorExpr); ok && sel.X == id {
@@ -1252,6 +1257,9 @@ func functionReferencesPairUsing(unit *declUnit, pairUsing map[string]bool, mode
 		}
 		return true
 	})
+	if scanErr != nil {
+		return false, scanErr
+	}
 	return found, nil
 }
 
@@ -1936,23 +1944,28 @@ func renderAggregateRunner(runnerNames []string) string {
 }
 
 func writeGeneratedOutput(dir string, files []GeneratedFile) error {
+	if len(files) == 0 {
+		return fmt.Errorf("refusing to write empty generated file set in %s", dir)
+	}
+
 	desired := make(map[string]bool, len(files))
 	for _, file := range files {
+		if file.Name == "" || filepath.Base(file.Name) != file.Name {
+			return fmt.Errorf("invalid generated file name %q", file.Name)
+		}
+		if desired[file.Name] {
+			return fmt.Errorf("duplicate generated file name %q", file.Name)
+		}
 		desired[file.Name] = true
-		path := filepath.Join(dir, file.Name)
-		if existing, err := os.ReadFile(path); err == nil && !strings.HasPrefix(string(existing), generatedHeader) {
-			return fmt.Errorf("refusing to overwrite non-generated file %s", path)
-		}
-		if err := os.WriteFile(path, file.Content, 0o644); err != nil {
-			return fmt.Errorf("write %s: %w", path, err)
-		}
 	}
+
+	var stale []string
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read output directory %s: %w", dir, err)
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || desired[entry.Name()] || !strings.HasSuffix(entry.Name(), ".go") {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
@@ -1960,10 +1973,68 @@ func writeGeneratedOutput(dir string, files []GeneratedFile) error {
 		if err != nil {
 			return fmt.Errorf("read %s: %w", path, err)
 		}
-		if strings.HasPrefix(string(data), generatedHeader) {
-			if err := os.Remove(path); err != nil {
-				return fmt.Errorf("remove stale generated file %s: %w", path, err)
+		if desired[entry.Name()] {
+			if !strings.HasPrefix(string(data), generatedHeader) {
+				return fmt.Errorf("refusing to overwrite non-generated file %s", path)
 			}
+			continue
+		}
+		if strings.HasPrefix(string(data), generatedHeader) {
+			stale = append(stale, path)
+		}
+	}
+	for _, file := range files {
+		path := filepath.Join(dir, file.Name)
+		if existing, err := os.ReadFile(path); err == nil && !strings.HasPrefix(string(existing), generatedHeader) {
+			return fmt.Errorf("refusing to overwrite non-generated file %s", path)
+		}
+	}
+
+	type stagedFile struct {
+		tmp  string
+		dest string
+	}
+	staged := make([]stagedFile, 0, len(files))
+	cleanup := func() {
+		for _, s := range staged {
+			if s.tmp != "" {
+				_ = os.Remove(s.tmp)
+			}
+		}
+	}
+	for _, file := range files {
+		tmp, err := os.CreateTemp(dir, ".updatetests-*.tmp")
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("create temporary generated file in %s: %w", dir, err)
+		}
+		tmpName := tmp.Name()
+		staged = append(staged, stagedFile{tmp: tmpName, dest: filepath.Join(dir, file.Name)})
+		if _, err := tmp.Write(file.Content); err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return fmt.Errorf("write temporary generated file for %s: %w", file.Name, err)
+		}
+		if err := tmp.Chmod(0o644); err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return fmt.Errorf("chmod temporary generated file for %s: %w", file.Name, err)
+		}
+		if err := tmp.Close(); err != nil {
+			cleanup()
+			return fmt.Errorf("close temporary generated file for %s: %w", file.Name, err)
+		}
+	}
+	for i, s := range staged {
+		if err := os.Rename(s.tmp, s.dest); err != nil {
+			cleanup()
+			return fmt.Errorf("replace generated file %s: %w", s.dest, err)
+		}
+		staged[i].tmp = ""
+	}
+	for _, path := range stale {
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("remove stale generated file %s: %w", path, err)
 		}
 	}
 	return nil
@@ -1977,6 +2048,9 @@ func run() error {
 	candidates, err := SelectCandidates(*src)
 	if err != nil {
 		return err
+	}
+	if len(candidates) == 0 {
+		return fmt.Errorf("no eligible upstream candidate files selected; refusing to rewrite generated output")
 	}
 	files, err := GenerateFiles(*src, candidates)
 	if err != nil {

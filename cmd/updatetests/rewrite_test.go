@@ -283,6 +283,64 @@ func TestLogout(t *testing.T) {
 	assertAllGofmt(t, out)
 }
 
+func TestGenerateFilesEmptyCandidatesRejectedAndOutputPreserved(t *testing.T) {
+	dir := t.TempDir()
+	existingPath := filepath.Join(dir, "existing.go")
+	existingContent := generatedHeader + "package imapservertests\n"
+	if err := os.WriteFile(existingPath, []byte(existingContent), 0o644); err != nil {
+		t.Fatalf("write existing generated file: %v", err)
+	}
+
+	pkg := writeFixturePackage(t, dir, map[string]string{
+		"unrelated_test.go": "package imapclient_test\n",
+	})
+	out, err := GenerateFiles(pkg, nil)
+	if err == nil {
+		t.Fatalf("GenerateFiles() = %d files, nil; want error for empty candidates", len(out))
+	}
+	if out != nil {
+		t.Errorf("GenerateFiles() returned partial output: %v", out)
+	}
+
+	if err := writeGeneratedOutput(dir, nil); err == nil {
+		t.Fatal("writeGeneratedOutput() error = nil; want error for empty generated file set")
+	}
+	got, err := os.ReadFile(existingPath)
+	if err != nil {
+		t.Fatalf("existing generated file was removed: %v", err)
+	}
+	if string(got) != existingContent {
+		t.Errorf("existing generated file changed: got %q, want %q", got, existingContent)
+	}
+}
+
+func TestWriteGeneratedOutputPrevalidatesAllPaths(t *testing.T) {
+	dir := t.TempDir()
+	nonGeneratedPath := filepath.Join(dir, "b.go")
+	nonGeneratedContent := "package imapservertests\n\n// hand-written\n"
+	if err := os.WriteFile(nonGeneratedPath, []byte(nonGeneratedContent), 0o644); err != nil {
+		t.Fatalf("write non-generated file: %v", err)
+	}
+
+	files := []GeneratedFile{
+		{Name: "a.go", Content: []byte(generatedHeader + "package imapservertests\n")},
+		{Name: "b.go", Content: []byte(generatedHeader + "package imapservertests\n")},
+	}
+	if err := writeGeneratedOutput(dir, files); err == nil {
+		t.Fatal("writeGeneratedOutput() error = nil; want collision error")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.go")); !os.IsNotExist(err) {
+		t.Errorf("writeGeneratedOutput() wrote a.go before failing validation: stat error = %v", err)
+	}
+	got, err := os.ReadFile(nonGeneratedPath)
+	if err != nil {
+		t.Fatalf("read non-generated file: %v", err)
+	}
+	if string(got) != nonGeneratedContent {
+		t.Errorf("non-generated file changed: got %q, want %q", got, nonGeneratedContent)
+	}
+}
+
 func TestRenderFileRunnerReturnsError(t *testing.T) {
 	if got, err := renderFileRunner("runBadTests", []string{"bad name"}); err == nil {
 		t.Fatalf("renderFileRunner() = %q, nil; want error", got)
