@@ -1,0 +1,29 @@
+// Package imapservertests provides reusable upstream imapclient tests that run
+// against a server implementation supplied by a callback.
+package imapservertests
+
+import (
+	"io"
+	"testing"
+
+	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+)
+
+// NewClientServerPair creates a test server and a client connected to it in
+// state. options is nil for ordinary construction. The returned closer releases
+// the pair's resources when the test completes.
+type NewClientServerPair func(
+	t *testing.T,
+	state imap.ConnState,
+	options *imapclient.Options,
+) (*imapclient.Client, io.Closer)
+
+// runGeneratedTests dispatches the generated test suite.
+var runGeneratedTests = func(t *testing.T, factory NewClientServerPair) {}
+
+// Run executes all extracted tests using factory to construct a fresh
+// client/server pair for each test. Each call uses its own factory.
+func Run(t *testing.T, factory NewClientServerPair) {
+	runGeneratedTests(t, factory)
+}
