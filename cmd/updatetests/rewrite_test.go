@@ -241,6 +241,54 @@ var aaaDefault = imap.ConnStateAuthenticated
 	assertAllGofmt(t, first)
 }
 
+func TestGenerateFilesImplementationTypeAssertionNotes(t *testing.T) {
+	files := map[string]string{
+		"client_test.go": `package imapclient_test
+
+import (
+	"testing"
+
+	"github.com/emersion/go-imap/v2"
+)
+
+type dovecotServer struct{}
+
+func (srv *dovecotServer) Close() error { return nil }
+
+func TestLogout(t *testing.T) {
+	client, server := newClientServerPair(t, imap.ConnStateAuthenticated)
+	defer server.Close()
+
+	if _, ok := server.(*dovecotServer); ok {
+		t.Skip("Dovecot connections don't reply to LOGOUT")
+	}
+	_ = client
+}
+`,
+	}
+
+	out := generateFixtureFiles(t, files)
+	client := generatedFileContent(t, out, "client.go")
+	assertContainsAll(t, client, []string{
+		"// Preserves upstream implementation-type assertion(s) on *dovecotServer.",
+		"// Referenced upstream declarations are retained to match upstream behavior.",
+		"if _, ok := server.(*dovecotServer); ok {",
+	})
+	declarations := generatedFileContent(t, out, "upstream_declarations.go")
+	assertContainsAll(t, declarations, []string{
+		"// Retained upstream implementation type; asserted by generated tests: TestLogout.",
+		"type dovecotServer struct{}",
+		"func (srv *dovecotServer) Close() error",
+	})
+	assertAllGofmt(t, out)
+}
+
+func TestRenderFileRunnerReturnsError(t *testing.T) {
+	if got, err := renderFileRunner("runBadTests", []string{"bad name"}); err == nil {
+		t.Fatalf("renderFileRunner() = %q, nil; want error", got)
+	}
+}
+
 func TestGenerateFilesDiagnostics(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -284,6 +332,27 @@ func TestBad(state int) {
 `,
 			},
 			wantParts: []string{"bad_test.go", "TestBad", "*testing.T"},
+		},
+		{
+			name: "unresolved import path",
+			files: map[string]string{
+				"bad_test.go": `package imapclient_test
+
+import (
+	"testing"
+
+	"example.com/missing/package"
+	"github.com/emersion/go-imap/v2"
+)
+
+func TestBad(t *testing.T) {
+	client, server := newClientServerPair(t, imap.ConnStateSelected)
+	_, _ = client, server
+	_ = missing.Unused
+}
+`,
+			},
+			wantParts: []string{"resolve package names", "example.com/missing/package", "no required module provides package"},
 		},
 		{
 			name: "undefined identifier",

@@ -633,6 +633,8 @@ func GenerateFiles(pkg SourcePackage, candidateFiles []CandidateFile) ([]Generat
 	required := newRequiredSet(model)
 	unitImports := make(map[*declUnit][]importBinding)
 	outputByFile := make(map[string][]*funcOutput, len(candidates))
+	funcAssertedTypes := make(map[*declUnit][]string)
+	assertedTypeTests := make(map[string]map[string]bool)
 	for _, cand := range candidates {
 		sf := model.files[cand.Name]
 		var names []string
@@ -656,6 +658,16 @@ func GenerateFiles(pkg SourcePackage, candidateFiles []CandidateFile) ([]Generat
 				pos := sf.fset.Position(ident.Pos())
 				return nil, fmt.Errorf("%s:%d: in %s: identifier %s collides with injected factory parameter; unsupported",
 					sf.name, pos.Line, unit.name, runnerFactoryParam)
+			}
+			assertedTypes := findImplementationTypeAssertions(unit.decl, model)
+			if len(assertedTypes) > 0 {
+				funcAssertedTypes[unit] = assertedTypes
+				for _, typeName := range assertedTypes {
+					if assertedTypeTests[typeName] == nil {
+						assertedTypeTests[typeName] = make(map[string]bool)
+					}
+					assertedTypeTests[typeName][unit.name] = true
+				}
 			}
 			constructorSites, err := collectConstructorSites(unit.decl, sf, true)
 			if err != nil {
@@ -772,7 +784,16 @@ func GenerateFiles(pkg SourcePackage, candidateFiles []CandidateFile) ([]Generat
 					return nil, err
 				}
 			}
-			body, err := formatNodeWithComments(out.unit.source, out.unit.decl)
+			var extra []*ast.CommentGroup
+			if types := funcAssertedTypes[out.unit]; len(types) > 0 {
+				if stmt := firstStmt(out.unit.decl); stmt != nil {
+					extra = append(extra, commentBefore(stmt, []string{
+						"// Preserves upstream implementation-type assertion(s) on " + pointerList(types) + ".",
+						"// Referenced upstream declarations are retained to match upstream behavior.",
+					}))
+				}
+			}
+			body, err := formatNodeWithComments(out.unit.source, out.unit.decl, extra...)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", sf.name, err)
 			}
@@ -783,7 +804,11 @@ func GenerateFiles(pkg SourcePackage, candidateFiles []CandidateFile) ([]Generat
 		}
 		sort.Strings(testNames)
 		runnerName := fileRunnerNames[cand.Name]
-		bodies = append(bodies, renderFileRunner(runnerName, testNames))
+		runnerBody, err := renderFileRunner(runnerName, testNames)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", sf.name, err)
+		}
+		bodies = append(bodies, runnerBody)
 		base, err := generatedFileBase(cand.Name)
 		if err != nil {
 			return nil, err
@@ -809,7 +834,23 @@ func GenerateFiles(pkg SourcePackage, candidateFiles []CandidateFile) ([]Generat
 		}
 		var bodies []string
 		for _, unit := range sharedUnits {
-			body, err := formatNodeWithComments(unit.source, unit.node)
+			var extra []*ast.CommentGroup
+			for _, name := range unit.topLevelNames() {
+				tests := assertedTypeTests[name]
+				if len(tests) == 0 {
+					continue
+				}
+				var testNames []string
+				for testName := range tests {
+					testNames = append(testNames, testName)
+				}
+				sort.Strings(testNames)
+				extra = append(extra, commentBefore(unit.node, []string{
+					"// Retained upstream implementation type; asserted by generated tests: " + strings.Join(testNames, ", ") + ".",
+				}))
+				break
+			}
+			body, err := formatNodeWithComments(unit.source, unit.node, extra...)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", unit.source.name, err)
 			}
@@ -977,8 +1018,8 @@ func buildPackageModel(pkg SourcePackage, targetPackage string) (*packageModel, 
 				continue
 			}
 			local := model.pkgNames[importPath]
-			if local == "" {
-				local = filepath.Base(importPath)
+			if local == "" && (spec.Name == nil || spec.Name.Name == "") {
+				return nil, fmt.Errorf("%s: package name for import %q is unresolved", raw.name, importPath)
 			}
 			explicit := false
 			if spec.Name != nil {
@@ -1102,17 +1143,12 @@ func resolveImportPackageNames(paths map[string]bool) (map[string]string, error)
 		return names, nil
 	}
 	sort.Strings(unresolved)
-	args := append([]string{"list", "-e", "-f", "{{.ImportPath}}\t{{.Name}}"}, unresolved...)
+	args := append([]string{"list", "-f", "{{.ImportPath}}\t{{.Name}}"}, unresolved...)
 	cmd := exec.Command("go", args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		for _, path := range unresolved {
-			names[path] = filepath.Base(path)
-		}
-		return names, nil
-	}
+	runErr := cmd.Run()
 	for _, line := range strings.Split(stdout.String(), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -1126,12 +1162,30 @@ func resolveImportPackageNames(paths map[string]bool) (map[string]string, error)
 			names[parts[0]] = strings.TrimSpace(parts[1])
 		}
 	}
+	var missing []string
 	for _, path := range unresolved {
 		if names[path] == "" {
-			names[path] = filepath.Base(path)
+			missing = append(missing, path)
 		}
 	}
+	if runErr != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			return nil, fmt.Errorf("resolve package names for imports %v: %w", missingOr(unresolved, missing), runErr)
+		}
+		return nil, fmt.Errorf("resolve package names for imports %v: %w: %s", missingOr(unresolved, missing), runErr, detail)
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("resolve package names for imports: go list returned no package name for %v", missing)
+	}
 	return names, nil
+}
+
+func missingOr(all, missing []string) []string {
+	if len(missing) > 0 {
+		return missing
+	}
+	return all
 }
 
 func receiverTypeName(recv *ast.FieldList) string {
@@ -1751,7 +1805,69 @@ func renderGeneratedFile(name string, usage *importUsage, pkgNames map[string]st
 	return formatted, nil
 }
 
-func formatNodeWithComments(sf *parsedSourceFile, node ast.Node) (string, error) {
+func firstStmt(decl *ast.FuncDecl) ast.Stmt {
+	if decl == nil || decl.Body == nil || len(decl.Body.List) == 0 {
+		return nil
+	}
+	return decl.Body.List[0]
+}
+
+func pointerList(names []string) string {
+	sorted := append([]string(nil), names...)
+	sort.Strings(sorted)
+	for i := range sorted {
+		sorted[i] = "*" + sorted[i]
+	}
+	return strings.Join(sorted, ", ")
+}
+
+func commentBefore(node ast.Node, lines []string) *ast.CommentGroup {
+	pos := node.Pos() - 1
+	if pos < 1 {
+		pos = 1
+	}
+	cg := &ast.CommentGroup{}
+	for _, line := range lines {
+		cg.List = append(cg.List, &ast.Comment{Slash: pos, Text: line})
+	}
+	return cg
+}
+
+func findImplementationTypeAssertions(decl *ast.FuncDecl, model *packageModel) []string {
+	if decl == nil || decl.Body == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var names []string
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		ta, ok := n.(*ast.TypeAssertExpr)
+		if !ok || ta.Type == nil {
+			return true
+		}
+		name := baseTypeName(ta.Type)
+		if name == "" {
+			return true
+		}
+		unit := model.symbolUnits[name]
+		if unit == nil || unit.isFunc || !isTypeDecl(unit) {
+			return true
+		}
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+		return true
+	})
+	sort.Strings(names)
+	return names
+}
+
+func isTypeDecl(unit *declUnit) bool {
+	gd, ok := unit.node.(*ast.GenDecl)
+	return ok && gd.Tok == token.TYPE
+}
+
+func formatNodeWithComments(sf *parsedSourceFile, node ast.Node, extra ...*ast.CommentGroup) (string, error) {
 	var doc *ast.CommentGroup
 	switch n := node.(type) {
 	case *ast.FuncDecl:
@@ -1773,6 +1889,9 @@ func formatNodeWithComments(sf *parsedSourceFile, node ast.Node) (string, error)
 			add(cg)
 		}
 	}
+	for _, cg := range extra {
+		add(cg)
+	}
 	fake := &ast.File{
 		Name:     ast.NewIdent("generated"),
 		Decls:    []ast.Decl{node.(ast.Decl)},
@@ -1790,17 +1909,20 @@ func formatNodeWithComments(sf *parsedSourceFile, node ast.Node) (string, error)
 	return strings.TrimSpace(text), nil
 }
 
-func renderFileRunner(runnerName string, testNames []string) string {
+func renderFileRunner(runnerName string, testNames []string) (string, error) {
 	var b strings.Builder
 	b.WriteString("func " + runnerName + "(t *testing.T, factory NewClientServerPair) {\n")
 	for _, testName := range testNames {
-		helperName, _ := generatedHelperName(testName)
+		helperName, err := generatedHelperName(testName)
+		if err != nil {
+			return "", fmt.Errorf("runner %s test %s: %w", runnerName, testName, err)
+		}
 		b.WriteString("\tt.Run(" + strconv.Quote(testName) + ", func(t *testing.T) {\n")
 		b.WriteString("\t\t" + helperName + "(t, factory)\n")
 		b.WriteString("\t})\n")
 	}
 	b.WriteString("}")
-	return b.String()
+	return b.String(), nil
 }
 
 func renderAggregateRunner(runnerNames []string) string {

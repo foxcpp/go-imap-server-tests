@@ -8,6 +8,7 @@ import (
 	"os/exec"
 )
 
+// Retained upstream implementation type; asserted by generated tests: TestLogout.
 type dovecotServer struct {
 	cmd  *exec.Cmd
 	conn net.Conn

@@ -48,6 +48,8 @@ func runTestLogin(t *testing.T, factory NewClientServerPair) {
 }
 
 func runTestLogout(t *testing.T, factory NewClientServerPair) {
+	// Preserves upstream implementation-type assertion(s) on *dovecotServer.
+	// Referenced upstream declarations are retained to match upstream behavior.
 	client, server := factory(t, imap.ConnStateAuthenticated, nil)
 	defer server.Close()
 
