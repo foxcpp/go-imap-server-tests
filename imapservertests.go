@@ -19,8 +19,9 @@ type NewClientServerPair func(
 	options *imapclient.Options,
 ) (*imapclient.Client, io.Closer)
 
-// runGeneratedTests dispatches the generated test suite.
-var runGeneratedTests = func(t *testing.T, factory NewClientServerPair) {}
+// runGeneratedTests dispatches the generated test suite. It defaults to the
+// generated aggregate runner and is replaceable in package tests.
+var runGeneratedTests = runTests
 
 // Run executes all extracted tests using factory to construct a fresh
 // client/server pair for each test. Each call uses its own factory.
