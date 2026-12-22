@@ -2,6 +2,8 @@
 // against a server implementation supplied by a callback.
 package imapservertests
 
+//go:generate go tool github.com/foxcpp/go-imap-server-tests/cmd/updatetests
+
 import (
 	"io"
 	"testing"
